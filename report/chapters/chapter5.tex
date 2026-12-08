@@ -1,79 +1,40 @@
-\section{Kết quả đạt được}
+\section{Đánh giá kết quả đạt được}
 
-Đồ án đã xây dựng được chuỗi kỹ thuật cốt lõi của chiến lược Backup and Restore: hạ tầng Primary tại Sydney, sao chép artifact sang Singapore, control plane DR, runtime stack theo nhu cầu, RDS restore, cập nhật secret, scale ECS và health gate trước khi cho phép cutover.
-
-Lần thực nghiệm ngày 30/09/2026 cho thấy workflow có thể tạo hoàn chỉnh runtime tại Singapore, khôi phục RDS và đưa ba target group về trạng thái healthy. Application health đạt sau khoảng 19 phút 15 giây; bước cuối ngay trước trạng thái thành công hoàn tất sau khoảng 19 phút 17 giây. Kịch bản được thực hiện ở chế độ an toàn nên Route~53 không bị thay đổi.
+Đối chiếu với mục tiêu đề ra ở Chương~\ref{c:tongquan}, hệ thống đã hoàn thành trọn vẹn chu trình từ triển khai tự động bằng Infrastructure as Code, vận hành ứng dụng phân tán nhiều dịch vụ tại Sydney, đồng bộ dữ liệu/artifact liên vùng sang Singapore cho đến tự động phát hiện sự cố và khôi phục hoàn chỉnh kèm cắt chuyển DNS. Bảng~\ref{tab:objectives} tóm tắt kết quả kiểm chứng trên môi trường AWS thực tế.
 
 \begin{table}[H]
 \centering
-\caption{Đối chiếu mục tiêu và kết quả đạt được}
+\caption{Tổng hợp kết quả đạt được so với mục tiêu thiết kế}
 \label{tab:objectives}
-\begin{tabularx}{\textwidth}{@{}p{4.2cm}p{3cm}X@{}}
+\small
+\begin{tabularx}{\textwidth}{@{}p{3.8cm}p{2.5cm}X@{}}
 \toprule
-\textbf{Mục tiêu} & \textbf{Kết quả} & \textbf{Nhận xét} \\
+\textbf{Hạng mục mục tiêu} & \textbf{Trạng thái} & \textbf{Minh chứng trên tài khoản AWS} \\
 \midrule
-IaC đa vùng & Hoàn thành & Nested CloudFormation cho Primary, DR và automation \\
-Backup/copy RDS & Hoàn thành & Recovery point Singapore được restore thành công \\
-Replicate image/secret & Hoàn thành & Artifact cần thiết có mặt tại DR Region \\
-Tự động dựng DR runtime & Hoàn thành & Runtime stack đạt \texttt{CREATE\_COMPLETE} \\
-Khởi chạy ứng dụng DR & Hoàn thành & Ba ECS service được scale và ALB health gate thành công \\
-Kiểm tra dữ liệu record & Hoàn thành & Run 04 đối chiếu record tại DR đạt PASS \\
-DNS cutover & Hoàn thành & Run 08 chuyển DNS sang Singapore và failback về Sydney \\
-Cleanup & Hoàn thành & RDS restore và runtime stack đã được xóa sau test \\
+Hạ tầng IaC đa vùng & Hoàn thành & 20+ template CloudFormation đóng gói S3, triển khai lặp lại qua PowerShell \\
+Vận hành workload chính & Hoàn thành & Cụm \texttt{prod-dr-primary-ecs} (3 services) \& RDS PostgreSQL 16 hoạt động ổn định \\
+Sao lưu \& nhân bản liên vùng & Hoàn thành & 23 điểm khôi phục tại \texttt{prod-dr-backup-vault}; ECR \& Secret đồng bộ sang SG \\
+Phát hiện \& điều phối DR tự động & Hoàn thành & Composite Alarm $\rightarrow$ EventBridge $\rightarrow$ Step Functions hoàn tất trong \textbf{18p 50s} \\
+Kiểm soát an toàn \& toàn vẹn & Hoàn thành & Khóa DynamoDB, cửa sổ xác nhận 90s, đối chiếu bản ghi DB sau restore khớp 100\% \\
+Tối ưu chi phí sau diễn tập & Hoàn thành & Runtime stack và RDS DR được xóa sạch sau test, chỉ giữ control plane serverless \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-\section{Đánh giá kiến trúc}
+Về mặt kiến trúc, giải pháp chứng minh rõ ưu thế kinh tế của mô hình \textit{Backup and Restore kết hợp Control Plane thường trực}: ở trạng thái bình thường, vùng Singapore không tiêu tốn bất kỳ chi phí theo giờ nào cho RDS instance, Fargate compute, ALB hay NAT Gateway, nhưng khi xảy ra sự cố vẫn tự động tái lập được môi trường tương đương vùng chính mà không cần thao tác thủ công rời rạc.
 
-Ưu điểm chính của hệ thống là mức độ tự động hóa cao trong khi chi phí standby được giữ thấp. Singapore lưu trữ backup, image, secret và control plane nhưng không duy trì RDS, ALB, NAT Gateway hoặc ECS task của workload DR trong trạng thái bình thường. Khi được kích hoạt, workflow tạo đúng các tài nguyên cần thiết theo thứ tự phụ thuộc.
+\section{Các đánh đổi kỹ thuật và hạn chế}
 
-Việc sử dụng CloudFormation giúp hạ tầng có thể tái tạo và review. DynamoDB lock ngăn nhiều execution cùng sửa một tập tài nguyên. Workflow kiểm tra Primary trước và sau khi dựng DR, chỉ scale ECS sau khi RDS available, đồng thời yêu cầu cả ba target group healthy trước nhánh DNS. Chế độ safe test cho phép diễn tập phần lớn quy trình mà không tác động traffic production.
-
-Về bảo mật, ECS task nằm trong private subnet và không được cấp public IP; RDS không public; kết nối database được quản lý bằng Secrets Manager; dữ liệu, backup và artifact được mã hóa bằng KMS. IAM role được tách theo chức năng của Step Functions, Lambda, CloudFormation và AWS Backup.
-
-\section{Hạn chế}
-
-\subsection{Khả năng sẵn sàng trong từng Region}
-
-Primary và DR runtime sử dụng một NAT Gateway; RDS mặc định Single-AZ. Thiết kế này phù hợp mục tiêu tối ưu chi phí của đồ án nhưng chưa cung cấp HA đầy đủ trước sự cố ở phạm vi Availability Zone. Môi trường production quan trọng nên cân nhắc NAT Gateway theo AZ và RDS Multi-AZ.
-
-\subsection{DNS cutover}
-
-Workflow có khả năng tạo record Route~53 SECONDARY, nhưng input EventBridge và kịch bản test đều mặc định bỏ qua thao tác này. Hiện tại hệ thống phù hợp với mô hình tự động phục hồi hạ tầng, sau đó người vận hành quyết định cutover. Nếu bật chuyển DNS tự động, cần bổ sung bước phê duyệt hoặc policy rõ ràng, theo dõi \texttt{INSYNC} và probe bên ngoài AWS.
-
-\subsection{Failback và dữ liệu}
-
-Đồ án chưa có workflow failback dữ liệu hai chiều từ Singapore về Sydney. Nếu ứng dụng nhận dữ liệu mới sau cutover, việc quay lại Primary cần quy trình backup hoặc replication ngược, kiểm tra consistency và kiểm soát thời điểm dừng ghi. Run 08 đã kiểm thử DNS failback về Sydney, nhưng chưa thay thế cho quy trình đồng bộ dữ liệu hai chiều.
-
-Run 04 đã lưu ID record trước backup và kết quả truy vấn sau restore, đạt `DataRestoreValidation: PASS`.
-
-\subsection{Idempotency và vận hành}
-
-DynamoDB lock giảm nguy cơ chạy đồng thời, nhưng restore token được sinh ngẫu nhiên cho mỗi lần gọi Lambda. Một retry xảy ra sau khi AWS Backup đã nhận request nhưng trước khi Lambda nhận response có thể tạo cửa sổ không nhất quán. Token nên được tạo xác định từ execution ID và recovery point.
-
-Workflow giữ lại tài nguyên khi thất bại để phục vụ điều tra. Cách làm này an toàn cho dữ liệu nhưng có thể phát sinh chi phí nếu không có cảnh báo và cleanup kịp thời. Cần alarm cho execution thất bại, lock tồn tại quá lâu và runtime hoạt động vượt thời gian cho phép.
-
-\subsection{Ứng dụng demo}
-
-Ba service dùng chung code, image và PostgreSQL; auth và order chưa có nghiệp vụ độc lập. Ứng dụng chưa có authentication, WAF, rate limiting hoặc distributed tracing. Response HTTP 500 còn trả chi tiết exception database. Các điểm này không cản trở mục tiêu kiểm thử DR nhưng cần được hardening trước khi áp dụng cho production.
-
-\section{Hướng phát triển}
-
+Quá trình thiết kế và thực nghiệm cũng làm rõ bốn giới hạn kỹ thuật cần lưu ý khi mở rộng lên môi trường doanh nghiệp:
 \begin{enumerate}
-  \item Tự động lưu execution history, stack events, restore job và probe log vào S3 theo execution ID.
-  \item Thực hiện nhiều DR run trong cùng điều kiện để đánh giá độ ổn định của timeline.
-  \item Xây dựng quy trình failback và kiểm tra dữ liệu hai chiều.
-  \item Bổ sung manual approval hoặc policy tự động trước Route~53 cutover.
-  \item Tăng HA trong Region bằng RDS Multi-AZ và kiến trúc NAT theo AZ khi yêu cầu độ tin cậy cao hơn.
-  \item Hardening ứng dụng: lỗi trả về an toàn, authentication, WAF, TLS và tracing.
-  \item Đánh giá Pilot Light hoặc Warm Standby nếu yêu cầu thời gian phục hồi thấp hơn mức Backup and Restore hiện tại.
+  \item \textbf{Độ sẵn sàng nội vùng (Intra-Region HA):} Để tối ưu chi phí cho phạm vi môn học, mỗi VPC hiện dùng một NAT Gateway duy nhất và RDS ở chế độ Single-AZ. Trong môi trường sản xuất yêu cầu SLA cao, cần nâng cấp lên NAT Gateway theo từng AZ (hoặc dùng VPC Endpoints cho ECR/Secrets Manager) và bật RDS Multi-AZ để chịu lỗi cấp Availability Zone trước khi phải kích hoạt DR liên vùng.
+  \item \textbf{Giới hạn RTO và RPO của chiến lược Backup \& Restore:} Thời gian phục hồi thực tế khoảng 19 phút bị chi phối chủ yếu bởi tốc độ tạo stack mạng và khôi phục snapshot RDS; đồng thời chu kỳ backup 6 giờ quyết định ngưỡng RPO tối đa. Nếu nghiệp vụ yêu cầu RTO dưới 5 phút và RPO tính bằng giây, kiến trúc cần nâng lên Pilot Light hoặc Warm Standby với Aurora Global Database / RDS Cross-Region Read Replica.
+  \item \textbf{Quy trình Failback dữ liệu hai chiều:} Hệ thống đã hỗ trợ chuyển lưu lượng DNS quay về Sydney và dọn dẹp hạ tầng Singapore, nhưng nếu vùng Singapore phát sinh dữ liệu ghi mới trong thời gian chịu tải thay thế thì cần bổ sung quy trình sao lưu ngược (reverse backup/replication) và cửa sổ đóng băng ghi trước khi cắt chuyển lại về Sydney.
+  \item \textbf{Hoàn thiện bảo mật tầng ứng dụng demo:} Ba dịch vụ \texttt{auth}, \texttt{product}, \texttt{order} hiện dùng chung mã nguồn minh họa và chưa tích hợp HTTPS/WAF đầu cuối trên tên miền tùy chỉnh cũng như cơ chế sinh khóa chống lặp tất định (\textit{deterministic idempotency token}) cho bước gọi API khôi phục.
 \end{enumerate}
 
-Mỗi hướng tối ưu đều làm thay đổi chi phí và độ phức tạp vận hành. Vì vậy, kiến trúc tương lai cần được lựa chọn dựa trên mức độ quan trọng của workload thay vì chỉ tối thiểu hóa một chỉ số kỹ thuật.
+\section{Hướng phát triển và kết luận}
 
-\section{Kết luận}
+Trong giai đoạn tiếp theo, hệ thống có thể được hoàn thiện theo ba hướng chính: (1) tự động xuất toàn bộ nhật ký thực thi Step Functions, sự kiện CloudFormation và kết quả kiểm tra đầu cuối vào kho lưu trữ S3 theo từng mã phiên chạy để phục vụ kiểm toán định kỳ; (2) xây dựng state machine thứ hai chuyên trách quy trình đồng bộ dữ liệu ngược và failback an toàn về Sydney; và (3) tích hợp chứng chỉ TLS trên AWS Certificate Manager cùng AWS WAF cho Application Load Balancer ở cả hai vùng.
 
-Đồ án đã xây dựng và kiểm thử được hệ thống Disaster Recovery đa vùng trên AWS theo chiến lược Backup and Restore. Workload chính chạy tại Sydney; Singapore lưu các artifact phục hồi và chỉ tạo runtime khi workflow được kích hoạt. Step Functions tự động phối hợp CloudFormation, AWS Backup, RDS, Secrets Manager, ECS và ALB để đưa ứng dụng dự phòng về trạng thái healthy.
-
-Kết quả thực nghiệm lịch sử ghi nhận application health sau khoảng 19 phút 15 giây. Safe test run 02 ngày 22/11/2026 đạt workflow success sau `1605.971` giây, tương đương `26.766` phút. Hai số đo khác nhau do kích thước recovery point, thời gian provisioning và điều kiện dịch vụ tại từng lần chạy. Cả hai đều chưa bao gồm Route~53 cutover. Mô hình cho thấy khả năng giảm chi phí standby so với việc chạy hai Region đầy đủ, với đánh đổi là thời gian tạo hạ tầng và restore database.
+\textbf{Kết luận:} Đồ án đã giải quyết trọn vẹn bài toán xây dựng hệ thống Disaster Recovery đa vùng tối ưu chi phí trên AWS. Bằng cách kết hợp chuẩn hóa hạ tầng bằng CloudFormation, nhân bản bất đồng bộ dữ liệu/artifact liên vùng và điều phối có trạng thái bằng AWS Step Functions, hệ thống vừa loại bỏ được chi phí duy trì máy chủ dự phòng thường trực tại Singapore, vừa đảm bảo khả năng tự động phát hiện sự cố, khôi phục cơ sở dữ liệu, khởi chạy container và chuyển hướng lưu lượng thành công trong chưa đầy 19 phút.

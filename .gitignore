@@ -5,6 +5,6 @@ packaged-*.yaml
 __pycache__/
 *.pyc
 .env
-
+GEMINI.md/
 # Never commit local parameter files that may later contain account-specific data.
 cloudformation/parameters/*.local.json

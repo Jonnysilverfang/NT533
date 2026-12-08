@@ -1,212 +1,192 @@
-\section{Môi trường triển khai}
+\section{Kiểm chứng hoạt động cơ bản tại Primary Region}
 
-Primary Region của hệ thống đặt tại Sydney (\texttt{ap-southeast-2}); DR và automation đặt tại Singapore (\texttt{ap-southeast-1}). Hạ tầng được triển khai bằng AWS CloudFormation nested stack, AWS CLI và PowerShell. Ứng dụng chạy trên Python 3.12, được đóng gói thành container và lắng nghe tại cổng 8080.
+Theo yêu cầu kiểm chứng hoạt động cơ bản của hệ thống (\textit{basic system working}), sau khi hoàn tất quy trình cài đặt ở Chương~\ref{c:caidat}, nhóm xác minh trực tiếp ba dịch vụ microservice trên cụm \texttt{prod-dr-primary-ecs} và cơ sở dữ liệu \texttt{prod-dr-primary-db} tại Sydney (\texttt{ap-southeast-2}) thông qua điểm cuối Application Load Balancer.
 
-\begin{table}[H]
-\centering
-\caption{Cấu hình môi trường chính}
-\label{tab:environment}
-\begin{tabularx}{\textwidth}{@{}l l X@{}}
-\toprule
-\textbf{Hạng mục} & \textbf{Giá trị} & \textbf{Mô tả} \\
-\midrule
-Primary Region & \texttt{ap-southeast-2} & Sydney, chạy workload chính \\
-DR Region & \texttt{ap-southeast-1} & Singapore, lưu artifact và phục hồi theo nhu cầu \\
-Database & PostgreSQL 16, \texttt{db.t4g.micro} & RDS mã hóa, private subnet \\
-Container & Python 3.12, cổng 8080 & Ba ECS Fargate service \\
-ECS task size & 256 CPU, 512 MiB & Cấu hình cho ứng dụng demo \\
-Backup & Mỗi 6 giờ, giữ 7 ngày & Copy recovery point sang Singapore \\
-DR desired count & 1 mỗi service sau restore & Scale sau khi database sẵn sàng \\
-Workflow timeout & 43.200 giây & Giới hạn tối đa 12 giờ \\
-DNS test mode & Bỏ qua cutover & Không tác động traffic production \\
-\bottomrule
-\end{tabularx}
-\end{table}
+Kết quả truy vấn thực tế trên trình duyệt và API tới các đường dẫn định tuyến của ALB (Hình~\ref{fig:primary-basic-working}) xác nhận toàn bộ ba dịch vụ \texttt{auth}, \texttt{order} và \texttt{product} đều hoạt động ổn định, kết nối PostgreSQL thông suốt và lưu trữ bền vững bản ghi kiểm thử phục vụ đối chiếu sau khôi phục:
 
-Thông tin kết nối database được quản lý bằng AWS Secrets Manager. Các giá trị môi trường như ARN, hosted zone và email được truyền qua parameter; báo cáo không trình bày credential hoặc nội dung secret.
+\begin{lstlisting}[language=bash,caption={Kết quả kiểm tra hoạt động cơ bản và dữ liệu trên hệ thống chính tại Sydney},label={lst:basic-working}]
+# 1. Kiem tra suc khoe ung dung & ket noi PostgreSQL (/health)
+{"status": "healthy", "service": "product", "database": "connected", "region": "ap-southeast-2"}
 
-\section{Quy trình triển khai}
+# 2. Kiem tra dinh tuyen microservice (/auth va /order)
+{"service": "auth", "region": "ap-southeast-2", "status": "active"}
+{"service": "order", "region": "ap-southeast-2", "status": "active"}
 
-\subsection{Kiểm tra cú pháp}
-
-Trước khi deploy, nhóm chạy \texttt{validate.ps1} để kiểm tra toàn bộ template bằng \texttt{cfn-lint} tại cả hai Region, đồng thời compile bytecode cho Lambda và ứng dụng Python.
-
-\begin{lstlisting}[language=PowerShell,caption={Kiểm tra template và mã nguồn},label={lst:validate}]
-.\cloudformation\scripts\validate.ps1
+# 3. Truy van ban ghi du lieu thuc te tren PostgreSQL (/products)
+[{"id": 1, "name": "NT533-DR-TEST-20261122-060513", "price": 533.0, "created_at": "2026-11-22T06:05:13.632604"}]
 \end{lstlisting}
 
-\subsection{Bootstrap và đóng gói artifact}
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[trim=0 420 0 0, clip, width=0.92\textwidth]{img/chapter4/primary-basic-working.png}
+  \caption{Ứng dụng tại vùng chính Sydney phản hồi trạng thái \texttt{healthy} và bản ghi dữ liệu từ RDS PostgreSQL trên trình duyệt}
+  \label{fig:primary-basic-working}
+\end{figure}
 
-Regional baseline được triển khai tại Sydney và Singapore để tạo S3 artifact bucket, KMS key và AWS Backup vault. Ba ECR repository đích được chuẩn bị tại Singapore. Script \texttt{package.ps1} đóng gói các nested template; DR runtime template được lưu theo release version để workflow luôn tham chiếu một artifact hạ tầng xác định.
+\section{Lưu đồ điều phối tự động quy trình phục hồi thảm họa}
 
-\begin{lstlisting}[language=PowerShell,caption={Đóng gói nested template},label={lst:package}]
-.\cloudformation\scripts\package.ps1 `
-  -PrimaryArtifactBucket <PRIMARY_BUCKET> `
-  -DrArtifactBucket <DR_BUCKET> `
-  -ReleaseVersion v1.0.X
-\end{lstlisting}
-
-\subsection{Triển khai Primary và publish image}
-
-Primary stack tạo VPC, ALB, ECS, RDS, ECR, AWS Backup và monitoring tại Sydney. Các ECS service ban đầu có desired count bằng 0; sau khi image được build và push lên ECR, service được scale theo quy trình triển khai. Cross-Region replication chuyển image sang Singapore để DR runtime có thể pull image mà không phụ thuộc Primary Region.
-
-\begin{lstlisting}[language=PowerShell,caption={Publish image ứng dụng},label={lst:images}]
-.\cloudformation\scripts\publish-images.ps1 `
-  -AccountId <AWS_ACCOUNT_ID> `
-  -ImageTag v1 `
-  -RepositoryPrefix prod
-\end{lstlisting}
-
-ECR bật immutable tag, vì vậy mỗi bản phát hành cần sử dụng tag mới. Trước khi kiểm thử DR, nhóm cần xác nhận image đã xuất hiện tại Singapore.
-
-\subsection{Triển khai automation}
-
-Automation stack được triển khai tại Singapore sau khi các ARN của Primary alarm, source database, DR backup vault và runtime template đã sẵn sàng. EventBridge tại Sydney chuyển sự kiện alarm sang custom event bus tại Singapore; Step Functions tiếp nhận sự kiện và điều phối toàn bộ quá trình phục hồi.
-
-\section{Kịch bản kiểm thử DR}
-
-Nhóm sử dụng execution \path{real-data-dr-20260930-214735}, bắt đầu lúc 14:49:42 UTC ngày 30/09/2026. Kịch bản chạy theo chế độ an toàn với các giá trị sau:
-
-\begin{itemize}
-  \item trigger: \texttt{manual-test};
-  \item mô phỏng sự cố và test mode: bật;
-  \item chuyển Route~53: bỏ qua.
-\end{itemize}
-
-Nhờ đó workflow đi qua toàn bộ quá trình tạo runtime, restore database, scale ECS và kiểm tra ALB nhưng không thay đổi DNS production.
-
-Quá trình thực nghiệm diễn ra theo thứ tự:
-
-\begin{enumerate}
-  \item khởi tạo execution và chiếm DynamoDB lock;
-  \item xác nhận điều kiện DR, sau đó tạo stack \texttt{prod-dr-runtime-production};
-  \item chọn recovery point trong vault Singapore và khởi tạo AWS Backup restore job;
-  \item chờ RDS ở trạng thái \texttt{available}, cập nhật runtime secret;
-  \item scale ba service \texttt{auth}, \texttt{product} và \texttt{order} lên desired count 1;
-  \item kiểm tra ba target group đến khi tất cả healthy;
-  \item bỏ qua Route~53 cutover, gửi thông báo hoàn tất và giải phóng lock.
-\end{enumerate}
-
-\begin{table}[H]
-\centering
-\caption{Kết quả các hạng mục kiểm thử}
-\label{tab:test-status}
-\begin{tabularx}{\textwidth}{@{}p{4cm}p{5cm}X@{}}
-\toprule
-\textbf{Hạng mục} & \textbf{Cách thực hiện} & \textbf{Kết quả} \\
-\midrule
-Khởi tạo DR workflow & Manual safe test & Thành công \\
-Tạo DR runtime & CloudFormation nested stack & Thành công \\
-Restore RDS & AWS Backup recovery point tại Singapore & Thành công \\
-Khởi chạy ECS & Scale ba service sau khi RDS available & Thành công \\
-ALB health gate & Hai lần gọi Lambda \texttt{check-alb} & Thành công \\
-\bottomrule
-\end{tabularx}
-\end{table}
-
-Quá trình triển khai và thực hiện kịch bản DR được nhóm ghi lại dưới dạng video demo. Timeline định lượng trong báo cáo được đối chiếu độc lập từ lịch sử dịch vụ AWS.
-
-\section{Kết quả thực nghiệm}
-
-CloudTrail ghi nhận execution bắt đầu lúc \texttt{14:49:42 UTC}. CloudFormation runtime hoàn tất lúc \texttt{14:58:46.717 UTC}. AWS Backup restore job \texttt{1816ab82-...-013f29ece4bf} chạy từ \texttt{14:58:51.187 UTC} đến \texttt{15:07:18.723 UTC} với trạng thái \texttt{COMPLETED}. Ba ECS service được scale lúc \texttt{15:07:55 UTC}. Lần kiểm tra ALB thứ hai hoàn tất lúc \texttt{15:08:56.762 UTC}; ngay sau đó workflow kiểm tra Primary lần cuối và giải phóng lock. Bảng~\ref{tab:experiment-milestones} trích trực tiếp các trường có giá trị minh chứng từ dữ liệu AWS; Account ID và ARN đầy đủ không được đưa vào báo cáo.
-
-\begin{table}[H]
-\centering
-\caption{Các mốc chính của lần thực nghiệm DR ngày 30/09/2026}
-\label{tab:experiment-milestones}
-\small
-\begin{tabularx}{\textwidth}{@{}p{4.2cm}p{3.4cm}X@{}}
-\toprule
-\textbf{Mốc quan sát} & \textbf{Thời điểm UTC} & \textbf{Nguồn và giá trị minh chứng} \\
-\midrule
-\texttt{StartExecution} & 14:49:42.000 & CloudTrail; execution \texttt{real-data-dr-20260930-214735} \\
-CloudFormation \texttt{CREATE\_COMPLETE} & 14:58:46.717 & Stack \texttt{prod-dr-runtime-production} \\
-AWS Backup restore bắt đầu & 14:58:51.187 & Restore job \texttt{1816ab82-...-013f29ece4bf} \\
-AWS Backup restore hoàn tất & 15:07:18.723 & Trạng thái \texttt{COMPLETED}, tiến độ \texttt{100.00\%} \\
-RDS \texttt{available} được quan sát & 15:07:53.939 & Lambda \texttt{update-secret}; DB \texttt{prod-dr-restored-db} \\
-ECS bắt đầu scale & 15:07:55.000 & Cluster \texttt{prod-dr-dr-ecs}; ba service lên desired count 1 \\
-Các ALB target group healthy & 15:08:56.762 & Lần gọi \texttt{check-alb} thứ hai; ba target group qua health gate \\
-Release lock hoàn tất & 15:08:59.230 & Lambda \texttt{manage-lock}; bước cuối quan sát được của workflow \\
-\bottomrule
-\end{tabularx}
-\end{table}
-
-\begin{table}[H]
-\centering
-\caption{Thời lượng các giai đoạn của lần thực nghiệm DR}
-\label{tab:experiment-timeline}
-\begin{tabularx}{\textwidth}{@{}p{4.2cm}p{3.2cm}p{3.2cm}r@{}}
-\toprule
-\textbf{Giai đoạn} & \textbf{Bắt đầu UTC} & \textbf{Kết thúc UTC} & \textbf{Thời lượng} \\
-\midrule
-Chuẩn bị trước khi tạo runtime & 14:49:42.000 & 14:51:15.738 & 1 phút 33,738 giây \\
-Tạo DR runtime stack & 14:51:15.738 & 14:58:46.717 & 7 phút 30,979 giây \\
-Chuyển tiếp sang restore job & 14:58:46.717 & 14:58:51.187 & 4,470 giây \\
-Restore RDS bằng AWS Backup & 14:58:51.187 & 15:07:18.723 & 8 phút 27,536 giây \\
-Chờ workflow quan sát RDS available & 15:07:18.723 & 15:07:53.939 & 35,216 giây \\
-Cập nhật secret và bắt đầu scale ECS & 15:07:53.939 & 15:07:55.000 & 1,061 giây \\
-Scale ECS đến ALB healthy & 15:07:55.000 & 15:08:56.762 & 1 phút 1,762 giây \\
-ALB healthy đến release lock & 15:08:56.762 & 15:08:59.230 & 2,468 giây \\
-\midrule
-\textbf{Tổng: workflow start đến ALB healthy} & \textbf{14:49:42.000} & \textbf{15:08:56.762} & \textbf{19 phút 14,762 giây} \\
-Tổng: workflow start đến release lock & 14:49:42.000 & 15:08:59.230 & 19 phút 17,230 giây \\
-\bottomrule
-\end{tabularx}
-\end{table}
+Khi vùng chính gặp sự cố, toàn bộ quy trình chuyển đổi dự phòng sang Singapore được điều phối tự động bởi state machine \texttt{prod-dr-orchestrator} gồm 57 trạng thái, được nhóm thành 9 giai đoạn logic có kiểm soát khóa và nhánh xử lý lỗi như lưu đồ Hình~\ref{fig:dr-flowchart}.
 
 \begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  node distance=4.5mm and 6mm,
+  every node/.style={font=\scriptsize},
+  pbox/.style={draw=blue!70!black, rounded corners=2.5pt, align=center, text width=3.9cm, minimum height=9mm, fill=blue!5},
+  fbox/.style={draw=red!70!black, rounded corners=2.5pt, align=center, text width=3.9cm, minimum height=8.5mm, fill=red!6},
+  sbox/.style={draw=green!60!black, thick, rounded corners=2.5pt, align=center, text width=3.9cm, minimum height=9mm, fill=green!8},
+  >=Latex
+]
+  \node[pbox] (p1) {\textbf{1. Trigger \& Chiếm khóa}\\Kiểm tra sự kiện, ghi khóa DynamoDB};
+  \node[pbox, right=of p1] (p2) {\textbf{2. Chờ xác nhận 90s}\\Gửi SNS, kiểm tra lại Primary};
+  \node[pbox, right=of p2] (p3) {\textbf{3. Dựng DR Runtime}\\Tạo 6 nested stacks CFN (SG)};
+
+  \node[pbox, below=of p3] (p4) {\textbf{4. Chọn bản sao \& Restore}\\Tìm điểm mới nhất, gọi AWS Backup};
+  \node[pbox, left=of p4] (p5) {\textbf{5. Chờ RDS Available}\\Poll job restore \& trạng thái DB};
+  \node[pbox, left=of p5] (p6) {\textbf{6. Ghép Runtime Secret}\\Cập nhật endpoint DB mới};
+
+  \node[pbox, below=of p6] (p7) {\textbf{7. Scale 3 ECS Services}\\Tăng song song \texttt{auth/product/order}};
+  \node[pbox, right=of p7] (p8) {\textbf{8. Cổng ALB Health Gate}\\Poll 3 target groups đạt \texttt{healthy}};
+  \node[sbox, right=of p8] (p9) {\textbf{9. Cutover DNS \& Nhả khóa}\\UPSERT Route~53 \texttt{SECONDARY}, SNS};
+
+  \node[fbox, text width=11.5cm, below=5mm of p8] (fail) {\textbf{Nhánh hủy / xử lý lỗi an toàn (Catch \& Rollback):} Hủy sớm nếu Primary tự hồi phục sau 90s, hoặc tự động thử điểm sao lưu kế tiếp / gửi cảnh báo SNS \& giải phóng khóa DynamoDB khi gặp lỗi.};
+
+  \draw[->, thick] (p1) -- (p2);
+  \draw[->, thick] (p2) -- (p3);
+  \draw[->, thick] (p3) -- (p4);
+  \draw[->, thick] (p4) -- (p5);
+  \draw[->, thick] (p5) -- (p6);
+  \draw[->, thick] (p6) -- (p7);
+  \draw[->, thick] (p7) -- (p8);
+  \draw[->, thick] (p8) -- (p9);
+
+  \draw[->, dashed, red!70!black] (p7.south) -- ([yshift=0pt]p7.south |- fail.north);
+  \draw[->, dashed, red!70!black] (p8.south) -- (fail.north);
+\end{tikzpicture}
+\caption{Lưu đồ 9 giai đoạn điều phối phục hồi tự động của AWS Step Functions}
+\label{fig:dr-flowchart}
+\end{figure}
+
+Hình~\ref{fig:sfn-graph} ghi lại trực tiếp sơ đồ đồ thị thực thi (\textit{Graph View}) của phiên diễn tập tự động gần nhất trên tài khoản AWS ngày \textbf{30/11/2026} (mã thực thi \texttt{32f45af9-...-762540cf6cfb}), trong đó toàn bộ chuỗi trạng thái từ \texttt{ValidateTrigger} đến \texttt{UpsertSecondaryRecord} và \texttt{DrSucceeded} đều chuyển xanh hoàn tất.
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=0.74\textwidth]{img/chapter4/stepfunctions-graph.png}
+  \caption{Đồ thị thực thi thực tế của \texttt{prod-dr-orchestrator} hoàn tất toàn bộ nhánh failover (\texttt{DrSucceeded})}
+  \label{fig:sfn-graph}
+\end{figure}
+
+\section{Diễn biến và hình ảnh minh chứng phiên demo ngày 30/11/2026}
+
+Phiên chạy demo ngày 30/11/2026 được kích hoạt tự động theo luồng sự cố thật với tham số đầu vào \texttt{trigger="alarm"}, \texttt{test\_mode=false} và \texttt{skip\_route53\_switch=false}. Quá trình diễn ra qua bốn chặng quan sát trực tiếp trên AWS Console:
+
+\textbf{Chặng 1 --- Phát hiện sự cố tại Sydney và kích hoạt liên vùng:} Khi dịch vụ tại vùng chính ngừng đáp ứng lúc \texttt{10:53 UTC+07:00}, các cảnh báo thành phần (\texttt{auth}, \texttt{product}, \texttt{order}, \texttt{probe-failed}) và Composite Alarm \texttt{prod-dr-primary-application-unavailable} đồng loạt chuyển sang trạng thái \texttt{In alarm} (Hình~\ref{fig:cw-alarms}). EventBridge lập tức chuyển sự kiện sang Singapore, khởi chạy Step Functions lúc \texttt{10:53:26,381}. Sau khi ghi khóa DynamoDB và chờ hết cửa sổ xác nhận 90 giây (\texttt{10:54:57}), Lambda xác nhận Sydney vẫn lỗi nên chính thức bắt đầu dựng hạ tầng dự phòng.
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=0.74\textwidth]{img/chapter4/cloudwatch-alarms-sydney.png}
+  \caption{Năm cảnh báo CloudWatch tại Sydney chuyển sang \texttt{In alarm}, kích hoạt tự động luồng DR ngày 30/11/2026}
+  \label{fig:cw-alarms}
+\end{figure}
+
+\textbf{Chặng 2 --- Khởi tạo hạ tầng mạng và runtime theo nhu cầu tại Singapore:} Lúc \texttt{10:55:00}, Step Functions gọi CloudFormation khởi tạo root stack \path{prod-dr-runtime-production} cùng 6 nested stacks (\texttt{IamStack}, \texttt{NetworkStack}, \texttt{SecurityStack}, \texttt{AlbStack}, \texttt{EcsStack}, \texttt{MonitoringStack}). Toàn bộ VPC, NAT Gateway, ALB và cụm ECS khởi tạo ở mức 0 task đạt \texttt{CREATE\_COMPLETE} vào khoảng \texttt{11:02:33} (Hình~\ref{fig:cfn-dr}).
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=0.84\textwidth]{img/chapter4/cloudformation-dr-stacks.png}
+  \caption{Root stack \texttt{prod-dr-runtime-production} và 6 nested stacks được tạo tự động tại Singapore}
+  \label{fig:cfn-dr}
+\end{figure}
+
+\textbf{Chặng 3 --- Khôi phục cơ sở dữ liệu PostgreSQL từ AWS Backup:} Ngay khi có thông tin subnet và Security Group từ stack mới, Lambda \texttt{find-recovery-point} chọn bản sao lưu mới nhất tại \texttt{prod-dr-backup-vault} và khởi chạy restore job \texttt{ffd448f7-a627-457c-afa7-8fb5ab130893} lúc \texttt{11:02:36,161}. Step Functions định kỳ kiểm tra tiến độ mỗi 60 giây qua trạng thái \texttt{DescribeRestoreJob} (Hình~\ref{fig:sfn-events}). Quá trình khôi phục instance \texttt{prod-dr-restored-db} hoàn tất trên AWS Backup lúc \texttt{11:11:07,854} và được vòng lặp xác nhận \texttt{available} lúc \texttt{11:11:37,853}.
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=0.74\textwidth]{img/chapter4/stepfunctions-restore-events.png}
+  \caption{Nhật ký sự kiện Step Functions theo dõi tiến trình khôi phục RDS qua \texttt{DescribeRestoreJob}}
+  \label{fig:sfn-events}
+\end{figure}
+
+\textbf{Chặng 4 --- Khởi chạy ECS Fargate, vượt cổng kiểm tra sức khỏe và cắt chuyển DNS:} Lúc \texttt{11:11:37,989}, Lambda \texttt{update-secret} ghép endpoint RDS mới vào secret runtime; ngay sau đó nhánh song song \texttt{StartEcsServices} nâng đồng thời ba dịch vụ \texttt{prod-dr-auth}, \texttt{prod-dr-order}, \texttt{prod-dr-product} trên cụm \texttt{prod-dr-dr-ecs} lên \texttt{1/1 tasks running} (Hình~\ref{fig:ecs-dr}). Chỉ sau một chu kỳ chờ 30 giây, cả ba target group trên ALB Singapore đều đạt \texttt{healthy} lúc \texttt{11:12:11,180}. Hệ thống kiểm tra lại Sydney lần cuối rồi thực thi \texttt{UpsertSecondaryRecord} trên hosted zone \texttt{devopsss.site} của Route~53 (Change ID \texttt{C05748549S2Q5LDKM9W4}, đối chiếu cấu hình bản ghi Failover trên Hình~\ref{fig:route53-records}), gửi thông báo SNS, nhả khóa DynamoDB và hoàn tất lúc \texttt{11:12:16,597}.
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=0.74\textwidth]{img/chapter4/ecs-dr-services.png}
+  \caption{Ba dịch vụ Fargate trên cụm \texttt{prod-dr-dr-ecs} tại Singapore đạt trạng thái \texttt{1/1 tasks running}}
+  \label{fig:ecs-dr}
+\end{figure}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=0.88\textwidth]{img/chapter4/route53-failover-records.png}
+  \caption{Cấu hình bản ghi Failover DNS cho tên miền \texttt{devopsss.site} trên Amazon Route~53}
+  \label{fig:route53-records}
+\end{figure}
+
+\section{Phân tích định lượng thời gian phục hồi và dọn dẹp tài nguyên}
+
+Bảng~\ref{tab:nov30-timeline} và biểu đồ Hình~\ref{fig:recovery-stage-duration} tổng hợp chính xác thời lượng từng giai đoạn trích xuất từ lịch sử thực thi AWS Step Functions và AWS Backup của phiên demo ngày 30/11/2026 (múi giờ \texttt{UTC+07:00}).
+
+\begin{table}[!htbp]
+\centering
+\caption{Thời lượng chi tiết các giai đoạn trong phiên failover tự động ngày 30/11/2026}
+\label{tab:nov30-timeline}
+\small
+\begin{tabularx}{\textwidth}{@{}p{5.1cm}p{2.7cm}p{2.7cm}r@{}}
+\toprule
+\textbf{Giai đoạn thực thi} & \textbf{Bắt đầu (+07)} & \textbf{Kết thúc (+07)} & \textbf{Thời lượng} \\
+\midrule
+1. Chiếm khóa \& chờ xác nhận sự cố (90s) & 10:53:26,381 & 10:55:00,598 & 1 phút 34,217 giây \\
+2. Dựng hạ tầng DR Runtime (CloudFormation) & 10:55:00,598 & 11:02:33,210 & 7 phút 32,612 giây \\
+3. Chọn điểm khôi phục \& gọi Restore Job & 11:02:33,210 & 11:02:36,161 & 2,951 giây \\
+4. AWS Backup khôi phục RDS PostgreSQL & 11:02:36,161 & 11:11:07,854 & 8 phút 31,693 giây \\
+5. Chờ chu kỳ poll xác nhận RDS \texttt{available} & 11:11:07,854 & 11:11:37,853 & 29,999 giây \\
+6. Cập nhật runtime secret \& scale 3 ECS services & 11:11:37,853 & 11:11:39,972 & 2,119 giây \\
+7. Khởi động container \& vượt ALB Health Gate & 11:11:39,972 & 11:12:11,180 & 31,208 giây \\
+8. Kiểm tra lại Primary, UPSERT DNS \& nhả khóa & 11:12:11,180 & 11:12:16,597 & 5,417 giây \\
+\midrule
+\textbf{Tổng thời gian hoàn tất Failover \& DNS Cutover} & \textbf{10:53:26,381} & \textbf{11:12:16,597} & \textbf{18 phút 50,216 giây} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[!htbp]
 \centering
 \begin{tikzpicture}
 \begin{axis}[
   xbar,
-  width=0.86\textwidth,
-  height=7.2cm,
+  width=0.76\textwidth,
+  height=4.8cm,
   xlabel={Thời lượng (giây)},
   xmin=0,
-  xmax=620,
-  bar width=10pt,
-  symbolic y coords={Kích hoạt ứng dụng,Restore RDS,Chuyển tiếp restore,Tạo DR runtime,Chuẩn bị workflow},
+  xmax=610,
+  bar width=9.5pt,
+  symbolic y coords={Cutover DNS \& nhả khóa,Scale ECS \& ALB healthy,Restore RDS \& poll DB,Dựng DR CloudFormation,Xác nhận sự cố \& khóa},
   ytick=data,
   y dir=reverse,
   nodes near coords,
   nodes near coords align={horizontal},
   every node near coord/.append style={font=\scriptsize},
-  tick label style={font=\small},
-  label style={font=\small},
+  tick label style={font=\footnotesize},
+  label style={font=\footnotesize},
   grid=major,
   grid style={draw=gray!20},
   axis line style={draw=gray!60},
-  enlarge y limits=0.12
+  enlarge y limits=0.14
 ]
-\addplot[fill=blue!55,draw=blue!70!black] coordinates {
-  (98.039,Kích hoạt ứng dụng)
-  (507.536,Restore RDS)
-  (4.470,Chuyển tiếp restore)
-  (450.979,Tạo DR runtime)
-  (93.738,Chuẩn bị workflow)
+\addplot[fill=blue!55,draw=blue!75!black] coordinates {
+  (5.42,Cutover DNS \& nhả khóa)
+  (33.33,Scale ECS \& ALB healthy)
+  (544.64,Restore RDS \& poll DB)
+  (452.61,Dựng DR CloudFormation)
+  (94.22,Xác nhận sự cố \& khóa)
 };
 \end{axis}
 \end{tikzpicture}
-\caption{Thời lượng các giai đoạn từ workflow start đến ALB healthy}
+\caption{Phân bổ thời gian các giai đoạn trong tổng 1.130,22 giây (18 phút 50,22 giây) phục hồi}
 \label{fig:recovery-stage-duration}
 \end{figure}
 
-Kết quả trong Hình~\ref{fig:recovery-stage-duration} cho thấy phần lớn thời gian tập trung ở hai giai đoạn: tạo runtime CloudFormation và restore RDS. Sau khi restore job hoàn tất, hệ thống cần thêm khoảng 1 phút 38 giây để quan sát RDS available, cập nhật secret, scale ECS và đưa toàn bộ target group về trạng thái healthy.
+Số liệu thực nghiệm cho thấy 88,2\% tổng thời gian phục hồi nằm ở hai tác vụ cấp phát tài nguyên vật lý của đám mây là dựng stack mạng/ALB/ECS (\texttt{452,61} giây --- 40,0\%) và khôi phục đĩa dữ liệu RDS từ bản sao lưu (\texttt{544,64} giây kể cả chu kỳ poll --- 48,2\%). Ngược lại, nhờ đã nhân bản sẵn container image và secret tại Singapore, toàn bộ khâu ghép cấu hình, khởi chạy song song 3 dịch vụ Fargate, vượt kiểm tra sức khỏe và chuyển đổi bản ghi Route~53 chỉ mất tổng cộng \textbf{38,75 giây}.
 
-Thời gian 19 phút 17 giây phù hợp với ghi nhận ban đầu ``khoảng 21 phút'', nhưng có ranh giới đo rõ hơn: từ API \texttt{StartExecution} đến khi bước release lock ngay trước trạng thái thành công hoàn tất. Giá trị này phản ánh thời gian workflow trong điều kiện safe test của đồ án, không phải cam kết SLA của hệ thống production.
-
-\section{Phân tích thời gian phục hồi}
-
-CloudFormation bắt đầu tạo runtime sau khoảng 1 phút 34 giây, tương ứng với bước lock và confirmation window đầu workflow. Runtime stack cần khoảng 7 phút 31 giây để tạo VPC, NAT Gateway, security group, ALB, ECS service zero-count và monitoring. Đây là phần có thể rút ngắn nếu chuyển một số tài nguyên sang mô hình Pilot Light, nhưng đổi lại Singapore sẽ phát sinh chi phí thường trực cao hơn.
-
-RDS restore mất khoảng 8 phút 28 giây và là giai đoạn dài nhất. Thời gian này phụ thuộc kích thước recovery point, DB class và tải của dịch vụ AWS Backup/RDS. Sau restore, việc scale ba ECS service diễn ra song song. Health gate chỉ thành công ở lần kiểm tra thứ hai, khoảng một phút sau khi scale service.
-
-Kịch bản không thực hiện Route~53 cutover, vì vậy timeline không bao gồm thời gian thay đổi record, trạng thái \texttt{INSYNC} hoặc cache DNS phía client. Chu kỳ backup sáu giờ vẫn là yếu tố chính ảnh hưởng đến độ mới của dữ liệu phục hồi. Do đó, 19 phút 14,762 giây là thời gian safe test đến ALB healthy, chưa phải RTO production đầy đủ. RTO production phải đo đến Route~53 \texttt{INSYNC} và external probe PASS. RPO phải tính từ thời điểm sự cố thật, không dùng mặc định thời điểm bắt đầu Step Functions.
-
-Safe test run 02 ngày 22/11/2026 đạt \texttt{SUCCEEDED} từ `12:18:14.621+07:00` đến `12:45:00.592+07:00`, tương đương `1605.971` giây hoặc `26.766` phút. Runtime stack hoàn tất lúc `12:26:50.673+07:00`; restore job hoàn tất lúc `12:43:27.474+07:00`; ECS bắt đầu scale lúc `12:43:56.766+07:00`. Số đo này là proxy RTO đến workflow success trong safe test. Route~53 không cutover, nên chưa đo được thời gian DNS `INSYNC` và external probe.
-
-\section{Giới hạn thực nghiệm}
-
-Thực nghiệm được phân tích từ một execution nên chưa thể đánh giá độ biến thiên giữa nhiều lần chạy. State machine đã được xóa sau khi demo, làm execution history gốc không còn truy xuất được; timestamp cuối được xác định từ Lambda release lock ngay trước trạng thái \texttt{DrSucceeded}. Kịch bản cũng không đo downtime bằng probe bên ngoài và không cutover DNS.
-
-Các lần kiểm thử sau nên tự động lưu execution history, CloudFormation events, restore job, target health và probe log vào S3 theo execution ID. Khi có nhiều mẫu trong cùng điều kiện, nhóm mới có thể so sánh độ ổn định của thời gian phục hồi và đánh giá ảnh hưởng của kích thước database.
+Bên cạnh phiên failover đầy đủ trên, nhóm cũng đã thực hiện các kịch bản kiểm chứng bổ trợ gồm: diễn tập an toàn bỏ qua cắt chuyển DNS (\texttt{skip\_route53\_switch=true}), kiểm chứng toàn vẹn dữ liệu bản ghi ứng dụng sau khôi phục đạt \texttt{DataRestoreValidation: PASS}, kiểm thử từ chối kích hoạt sai nguồn (\texttt{InvalidTrigger}) và thu hồi hoàn toàn hạ tầng DR sau diễn tập bằng kịch bản \texttt{cleanup-dr-test.ps1} (xóa bản ghi \texttt{SECONDARY}, xóa \texttt{prod-dr-restored-db} và xóa stack \texttt{prod-dr-runtime-production}) để đưa chi phí vùng Singapore trở lại mức lưu trữ tối thiểu.
